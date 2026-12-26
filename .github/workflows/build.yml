@@ -35,8 +35,8 @@ jobs:
     - name: Set variables
       run: |
         git fetch --force https://github.com/MetaCubeX/mihomo.git "+refs/tags/v*:refs/tags/v*"
-        UPSTREAM_TAG="$(git describe --tags --match 'v*' --abbrev=0 HEAD)"
         PROJECT_SUFFIX="${GITHUB_REPOSITORY_OWNER,,}"
+        UPSTREAM_TAG="$(git describe --tags --match 'v*' --exclude "v*-${PROJECT_SUFFIX}.*" --abbrev=0 HEAD)"
         MOD_COUNT="$(git rev-list --count "${UPSTREAM_TAG}..HEAD")"
         VERSION="${UPSTREAM_TAG}-${PROJECT_SUFFIX}.${MOD_COUNT}"
         echo "VERSION=${VERSION}" >> $GITHUB_ENV
@@ -106,8 +106,8 @@ jobs:
     - name: Set Env
       run: |
         git fetch --force https://github.com/MetaCubeX/mihomo.git "+refs/tags/v*:refs/tags/v*"
-        UPSTREAM_TAG="$(git describe --tags --match 'v*' --abbrev=0 HEAD)"
         PROJECT_SUFFIX="${GITHUB_REPOSITORY_OWNER,,}"
+        UPSTREAM_TAG="$(git describe --tags --match 'v*' --exclude "v*-${PROJECT_SUFFIX}.*" --abbrev=0 HEAD)"
         MOD_COUNT="$(git rev-list --count "${UPSTREAM_TAG}..HEAD")"
         RELEASE_VERSION="${UPSTREAM_TAG}-${PROJECT_SUFFIX}.${MOD_COUNT}"
         echo "RELEASE_VERSION=${RELEASE_VERSION}" >> $GITHUB_ENV
