@@ -1261,6 +1261,17 @@ func (e *turnResponseError) Error() string {
 	return fmt.Sprintf("turn: control request 0x%04x failed (%d)", e.requestType, e.code)
 }
 
+func waitTurnServerErrorRetry(ctx context.Context, retry int) error {
+	timer := time.NewTimer(turnServerErrorRetryInterval << retry)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (c *turnControl) request(ctx context.Context, requestType, successType, errorType uint16, buildAttrs func([12]byte) [][]byte) (*stunMessage, error) {
 	c.requestMu.Lock()
 	defer c.requestMu.Unlock()
@@ -1319,20 +1330,10 @@ func (c *turnControl) requestLocked(ctx context.Context, requestType, successTyp
 				continue
 			}
 			if responseCode == 500 && serverErrorRetries < turnServerErrorMaxRetries {
-				delay := turnServerErrorRetryInterval << serverErrorRetries
-				serverErrorRetries++
-				timer := time.NewTimer(delay)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					return nil, fmt.Errorf("turn: control request 0x%04x retry after server error: %w", requestType, ctx.Err())
+				if err := waitTurnServerErrorRetry(ctx, serverErrorRetries); err != nil {
+					return nil, fmt.Errorf("turn: control request 0x%04x retry after server error: %w", requestType, err)
 				}
+				serverErrorRetries++
 				continue
 			}
 			return nil, &turnResponseError{requestType: requestType, code: responseCode}
@@ -1497,7 +1498,10 @@ func (c *turnControl) bindDataConnection(ctx context.Context, dataConn net.Conn,
 	}
 	defer dataConn.SetDeadline(time.Time{})
 
-	for attempt := 0; attempt < 3; attempt++ {
+	authRetries := 0
+	serverErrorRetries := 0
+retry:
+	for {
 		tid := stunNewTxnID()
 		attrs := [][]byte{stunBuildAttr(stunAttrConnID, connID)}
 		authenticated := c.key != nil
@@ -1542,20 +1546,26 @@ func (c *turnControl) bindDataConnection(ctx context.Context, dataConn net.Conn,
 				if responseCode == 401 && authenticated {
 					return fmt.Errorf("turn: connection bind failed (%d)", responseCode)
 				}
-				if (responseCode == 401 || responseCode == 438) && attempt < 2 {
+				if (responseCode == 401 || responseCode == 438) && authRetries < 2 {
 					if err := c.updateAuthLocked(response); err != nil {
 						return err
 					}
-					break
+					authRetries++
+					continue retry
+				}
+				if responseCode == 500 && serverErrorRetries < turnServerErrorMaxRetries {
+					if err := waitTurnServerErrorRetry(ctx, serverErrorRetries); err != nil {
+						return fmt.Errorf("turn: connection bind retry after server error: %w", err)
+					}
+					serverErrorRetries++
+					continue retry
 				}
 				return fmt.Errorf("turn: connection bind failed (%d)", responseCode)
 			default:
 				return fmt.Errorf("turn: unexpected connection bind response 0x%04x", response.messageType)
 			}
-			break
 		}
 	}
-	return fmt.Errorf("turn: connection bind authentication retry failed")
 }
 
 func writeAll(conn net.Conn, data []byte) error {

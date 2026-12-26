@@ -569,6 +569,90 @@ func TestTurnControlLimitsTemporaryServerErrorRetries(t *testing.T) {
 	}
 }
 
+func TestTurnConnectionBindRetriesTemporaryServerError(t *testing.T) {
+	controlClient, controlServer := net.Pipe()
+	dataClient, dataServer := net.Pipe()
+	control := newTurnControl(controlClient, "", "")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = controlServer.Close()
+		_ = dataClient.Close()
+		_ = dataServer.Close()
+	})
+
+	connectionID := []byte{1, 2, 3, 4}
+	serverErr := make(chan error, 1)
+	go func() {
+		for attempt := 0; attempt <= turnServerErrorMaxRetries; attempt++ {
+			request, err := stunReadMessage(dataServer)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if request.messageType != stunBindReq || !bytes.Equal(request.attr(stunAttrConnID), connectionID) {
+				serverErr <- fmt.Errorf("unexpected ConnectionBind request")
+				return
+			}
+			if attempt < turnServerErrorMaxRetries {
+				if err := writeAll(dataServer, stunBuildMsg(stunBindErr, request.transactionID,
+					stunBuildAttr(stunAttrErrCode, []byte{0, 0, 5, 0}),
+				)); err != nil {
+					serverErr <- err
+					return
+				}
+				continue
+			}
+			serverErr <- writeAll(dataServer, stunBuildMsg(stunBindOK, request.transactionID))
+			return
+		}
+	}()
+
+	if err := control.bindDataConnection(context.Background(), dataClient, connectionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnConnectionBindLimitsTemporaryServerErrorRetries(t *testing.T) {
+	controlClient, controlServer := net.Pipe()
+	dataClient, dataServer := net.Pipe()
+	control := newTurnControl(controlClient, "", "")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = controlServer.Close()
+		_ = dataClient.Close()
+		_ = dataServer.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		for attempt := 0; attempt <= turnServerErrorMaxRetries; attempt++ {
+			request, err := stunReadMessage(dataServer)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if err := writeAll(dataServer, stunBuildMsg(stunBindErr, request.transactionID,
+				stunBuildAttr(stunAttrErrCode, []byte{0, 0, 5, 0}),
+			)); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+		serverErr <- nil
+	}()
+
+	err := control.bindDataConnection(context.Background(), dataClient, []byte{1, 2, 3, 4})
+	if err == nil || !strings.Contains(err.Error(), "connection bind failed (500)") {
+		t.Fatalf("ConnectionBind error = %v, want TURN 500 response error", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTurnControlNegotiatesSHA256AndUserHash(t *testing.T) {
 	client, server := net.Pipe()
 	control := newTurnControl(client, "user", "pass")
