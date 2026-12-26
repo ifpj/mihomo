@@ -2,11 +2,20 @@ package outbound
 
 import (
 	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	C "github.com/metacubex/mihomo/constant"
 )
 
 func TestStunXorPeerAddrIPv6RoundTrip(t *testing.T) {
@@ -24,68 +33,157 @@ func TestStunXorPeerAddrIPv6RoundTrip(t *testing.T) {
 	}
 }
 
-func TestTurnControlRefreshesAllocationAndPermission(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-
-	targetIP := net.ParseIP("192.0.2.1")
-	control := &turnControl{
-		conn:       client,
-		targetIP:   targetIP,
-		targetPort: 443,
+func TestStunReadMessageRejectsMalformedAttribute(t *testing.T) {
+	tid := stunNewTxnID()
+	malformed := stunBuildMsg(stunRefreshOK, tid, []byte{
+		0, byte(stunAttrLifetime), 0, 8,
+		0, 0, 0, 10,
+	})
+	if _, err := stunReadMessage(bytes.NewReader(malformed)); err == nil || !strings.Contains(err.Error(), "truncated STUN attribute") {
+		t.Fatalf("stunReadMessage error = %v, want truncated attribute", err)
 	}
+}
+
+func TestTurnControlDispatchesByTransactionID(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
 	serverErr := make(chan error, 1)
 	go func() {
-		msgType, tid, attrs, err := stunReadMsg(server)
+		request, err := stunReadMessage(server)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if msgType != stunRefreshReq {
-			serverErr <- fmt.Errorf("first request type 0x%04x, want Refresh", msgType)
+		if request.messageType != stunRefreshReq {
+			serverErr <- fmt.Errorf("request type 0x%04x, want Refresh", request.messageType)
 			return
 		}
-		if got := binary.BigEndian.Uint32(attrs[stunAttrLifetime]); got != 600 {
-			serverErr <- fmt.Errorf("requested lifetime %d, want 600", got)
-			return
-		}
-		lifetime := make([]byte, 4)
-		binary.BigEndian.PutUint32(lifetime, 480)
-		if _, err := server.Write(stunBuildMsg(stunRefreshOK, tid, stunBuildAttr(stunAttrLifetime, lifetime))); err != nil {
+
+		indicationTID := stunNewTxnID()
+		peer := stunXorPeerAddr(net.ParseIP("192.0.2.10"), 53, indicationTID)
+		if err := writeAll(server, stunBuildMsg(stunDataInd, indicationTID,
+			stunBuildAttr(stunAttrXorPeer, peer),
+			stunBuildAttr(stunAttrData, []byte("dns")),
+		)); err != nil {
 			serverErr <- err
 			return
 		}
 
-		msgType, tid, attrs, err = stunReadMsg(server)
-		if err != nil {
-			serverErr <- err
-			return
-		}
-		if msgType != stunPermReq {
-			serverErr <- fmt.Errorf("second request type 0x%04x, want CreatePermission", msgType)
-			return
-		}
-		peerIP, peerPort := stunParseXorPeerAddr(attrs[stunAttrXorPeer], tid)
-		if !peerIP.Equal(targetIP) || peerPort != 443 {
-			serverErr <- fmt.Errorf("permission peer %s:%d, want %s:443", peerIP, peerPort, targetIP)
-			return
-		}
-		if _, err := server.Write(stunBuildMsg(stunPermOK, tid)); err != nil {
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 480)
+		if err := writeAll(server, stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+		)); err != nil {
 			serverErr <- err
 			return
 		}
 		serverErr <- nil
 	}()
 
-	lifetime, err := control.refreshAllocation(10 * time.Minute)
+	lifetime, err := control.refreshAllocation(context.Background(), 10*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if lifetime != 8*time.Minute {
 		t.Fatalf("refreshed lifetime %s, want 8m", lifetime)
 	}
-	if err := control.refreshPermission(); err != nil {
+	select {
+	case indication := <-control.indications:
+		if indication.messageType != stunDataInd || !bytes.Equal(indication.attr(stunAttrData), []byte("dns")) {
+			t.Fatalf("unexpected indication: type=0x%04x data=%q", indication.messageType, indication.attr(stunAttrData))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("data indication was not dispatched independently")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnControlAuthenticatesAndRetriesStaleNonce(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "user", "pass")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
+	keySum := md5.Sum([]byte("user:example.org:pass"))
+	key := keySum[:]
+	serverErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if request.messageType != stunRefreshReq || request.attr(stunAttrMsgIntg) != nil {
+			serverErr <- fmt.Errorf("initial Refresh was not unauthenticated")
+			return
+		}
+		if err := writeAll(server, stunBuildMsg(stunRefreshErr, request.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 1}),
+			stunBuildAttr(stunAttrRealm, []byte("example.org")),
+			stunBuildAttr(stunAttrNonce, []byte("old-nonce")),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		request, err = stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if err := request.verifyMessageIntegrity(key); err != nil {
+			serverErr <- fmt.Errorf("verify authenticated request: %w", err)
+			return
+		}
+		if !bytes.Equal(request.attr(stunAttrNonce), []byte("old-nonce")) {
+			serverErr <- fmt.Errorf("authenticated request did not use old nonce")
+			return
+		}
+		stale := stunBuildMsg(stunRefreshErr, request.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 38}),
+			stunBuildAttr(stunAttrRealm, []byte("example.org")),
+			stunBuildAttr(stunAttrNonce, []byte("new-nonce")),
+		)
+		if err := writeAll(server, stunSign(stale, key)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		request, err = stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if err := request.verifyMessageIntegrity(key); err != nil {
+			serverErr <- fmt.Errorf("verify retried request: %w", err)
+			return
+		}
+		if !bytes.Equal(request.attr(stunAttrNonce), []byte("new-nonce")) {
+			serverErr <- fmt.Errorf("retried request did not use new nonce")
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		success := stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+		)
+		if err := writeAll(server, stunSign(success, key)); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	if _, err := control.refreshAllocation(context.Background(), 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-serverErr; err != nil {
@@ -93,63 +191,709 @@ func TestTurnControlRefreshesAllocationAndPermission(t *testing.T) {
 	}
 }
 
-func TestTurnControlRetriesStaleNonce(t *testing.T) {
+func TestTurnControlNegotiatesSHA256AndUserHash(t *testing.T) {
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	control := newTurnControl(client, "user", "pass")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
 
-	control := &turnControl{conn: client, user: "user", pass: "pass"}
-	if err := control.updateAuth(map[uint16][]byte{
-		stunAttrRealm: []byte("example.org"),
-		stunAttrNonce: []byte("old-nonce"),
-	}); err != nil {
-		t.Fatal(err)
+	passwordAlgorithms := []byte{
+		0, byte(stunPasswordAlgorithmMD5), 0, 0,
+		0, byte(stunPasswordAlgorithmSHA256), 0, 0,
 	}
-
+	nonce := []byte("obMatJos2wAAAnonce") // Password algorithms + username anonymity.
+	keySum := sha256.Sum256([]byte("user:example.org:pass"))
+	userHash := sha256.Sum256([]byte("user:example.org"))
 	serverErr := make(chan error, 1)
 	go func() {
-		msgType, tid, attrs, err := stunReadMsg(server)
+		request, err := stunReadMessage(server)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if msgType != stunRefreshReq || !bytes.Equal(attrs[stunAttrNonce], []byte("old-nonce")) {
-			serverErr <- fmt.Errorf("first refresh did not use old nonce")
+		challenge := stunBuildMsg(stunRefreshErr, request.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 1}),
+			stunBuildAttr(stunAttrRealm, []byte("example.org")),
+			stunBuildAttr(stunAttrNonce, nonce),
+			stunBuildAttr(stunAttrPasswordAlgorithms, passwordAlgorithms),
+		)
+		if err := writeAll(server, challenge); err != nil {
+			serverErr <- err
 			return
 		}
-		errorCode := []byte{0, 0, 4, 38}
-		if _, err := server.Write(stunBuildMsg(stunRefreshErr, tid,
-			stunBuildAttr(stunAttrErrCode, errorCode),
+
+		request, err = stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if request.attr(stunAttrUsername) != nil || !bytes.Equal(request.attr(stunAttrUserHash), userHash[:]) {
+			serverErr <- fmt.Errorf("authenticated request did not use the expected USERHASH")
+			return
+		}
+		if !bytes.Equal(request.attr(stunAttrPasswordAlgorithms), passwordAlgorithms) {
+			serverErr <- fmt.Errorf("authenticated request did not echo PASSWORD-ALGORITHMS")
+			return
+		}
+		selected := request.attr(stunAttrPasswordAlgorithm)
+		if len(selected) != 4 || binary.BigEndian.Uint16(selected) != stunPasswordAlgorithmSHA256 {
+			serverErr <- fmt.Errorf("selected password algorithm = %x, want SHA-256", selected)
+			return
+		}
+		if err := request.verifyIntegrity(keySum[:], stunIntegritySHA256); err != nil {
+			serverErr <- fmt.Errorf("verify SHA-256 request: %w", err)
+			return
+		}
+
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		success := stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+		)
+		serverErr <- writeAll(server, stunSignWithIntegrity(success, keySum[:], stunIntegritySHA256))
+	}()
+
+	if _, err := control.refreshAllocation(context.Background(), 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	if control.passwordAlgorithm != stunPasswordAlgorithmSHA256 || control.integrity != stunIntegritySHA256 || !control.useUserHash {
+		t.Fatalf("negotiated auth state = algorithm %d, integrity %d, userHash %v", control.passwordAlgorithm, control.integrity, control.useUserHash)
+	}
+}
+
+func TestTurnControlUsesSHA256IntegrityWithMD5PasswordAlgorithm(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "user", "pass")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
+	passwordAlgorithms := []byte{0, byte(stunPasswordAlgorithmMD5), 0, 0}
+	keySum := md5.Sum([]byte("user:example.org:pass"))
+	serverErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		challenge := stunBuildMsg(stunRefreshErr, request.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 1}),
 			stunBuildAttr(stunAttrRealm, []byte("example.org")),
-			stunBuildAttr(stunAttrNonce, []byte("new-nonce")),
+			stunBuildAttr(stunAttrNonce, []byte("nonce")),
+			stunBuildAttr(stunAttrPasswordAlgorithms, passwordAlgorithms),
+		)
+		if err := writeAll(server, challenge); err != nil {
+			serverErr <- err
+			return
+		}
+
+		request, err = stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		selected := request.attr(stunAttrPasswordAlgorithm)
+		if len(selected) != 4 || binary.BigEndian.Uint16(selected) != stunPasswordAlgorithmMD5 {
+			serverErr <- fmt.Errorf("selected password algorithm = %x, want MD5", selected)
+			return
+		}
+		if err := request.verifyIntegrity(keySum[:], stunIntegritySHA256); err != nil {
+			serverErr <- fmt.Errorf("verify SHA-256 request with MD5-derived key: %w", err)
+			return
+		}
+
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		success := stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+		)
+		serverErr <- writeAll(server, stunSignWithIntegrity(success, keySum[:], stunIntegritySHA256))
+	}()
+
+	if _, err := control.refreshAllocation(context.Background(), 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	if control.passwordAlgorithm != stunPasswordAlgorithmMD5 || control.integrity != stunIntegritySHA256 {
+		t.Fatalf("negotiated auth state = algorithm %d, integrity %d", control.passwordAlgorithm, control.integrity)
+	}
+}
+
+func TestTurnControlRejectsPasswordAlgorithmBidDown(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "user", "pass")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- writeAll(server, stunBuildMsg(stunRefreshErr, request.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 1}),
+			stunBuildAttr(stunAttrRealm, []byte("example.org")),
+			stunBuildAttr(stunAttrNonce, []byte("obMatJos2gAAAnonce")),
+		))
+	}()
+
+	_, err := control.refreshAllocation(context.Background(), 10*time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "omitted PASSWORD-ALGORITHMS") {
+		t.Fatalf("refresh error = %v, want password algorithm bid-down error", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnControlRejectsMissingResponseIntegrity(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "user", "pass")
+	keySum := md5.Sum([]byte("user:example.org:pass"))
+	control.realm = "example.org"
+	control.nonce = []byte("nonce")
+	control.key = append([]byte(nil), keySum[:]...)
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		serverErr <- writeAll(server, stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+		))
+	}()
+
+	_, err := control.refreshAllocation(context.Background(), 10*time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "missing MESSAGE-INTEGRITY") {
+		t.Fatalf("refresh error = %v, want missing MESSAGE-INTEGRITY", err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnPacketConnWaitsForPermissionSuccess(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	packetConn := newTurnPacketConn(control, turnAddressFamilyIPv4)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = packetConn.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		permission, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if permission.messageType != stunPermReq {
+			serverErr <- fmt.Errorf("first message type 0x%04x, want CreatePermission", permission.messageType)
+			return
+		}
+		if err := server.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			serverErr <- err
+			return
+		}
+		if _, err := stunReadMessage(server); err == nil {
+			serverErr <- fmt.Errorf("Send Indication arrived before permission success")
+			return
+		} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+			serverErr <- fmt.Errorf("probe read error = %v, want timeout", err)
+			return
+		}
+		_ = server.SetReadDeadline(time.Time{})
+		if err := writeAll(server, stunBuildMsg(stunPermOK, permission.transactionID)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		indication, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if indication.messageType != stunSendInd || !bytes.Equal(indication.attr(stunAttrData), []byte("payload")) {
+			serverErr <- fmt.Errorf("unexpected Send Indication type=0x%04x data=%q", indication.messageType, indication.attr(stunAttrData))
+			return
+		}
+		serverErr <- nil
+	}()
+
+	n, err := packetConn.WriteTo([]byte("payload"), &net.UDPAddr{IP: net.ParseIP("192.0.2.20"), Port: 53})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len("payload") {
+		t.Fatalf("WriteTo returned %d, want %d", n, len("payload"))
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnAllocateUDPIPv6AndDeleteOnClose(t *testing.T) {
+	client, server := net.Pipe()
+	turn := &Turn{Base: &Base{prefer: C.DualStack}}
+	var packetConn net.PacketConn
+	t.Cleanup(func() {
+		_ = server.Close()
+		if packetConn != nil {
+			_ = packetConn.Close()
+		}
+	})
+
+	peerIP := net.ParseIP("2001:db8::53")
+	serverErr := make(chan error, 1)
+	go func() {
+		allocate, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		requestedFamily := allocate.attr(stunAttrReqFamily)
+		if len(requestedFamily) != 4 || requestedFamily[0] != stunAddressFamilyIPv6 {
+			serverErr <- fmt.Errorf("requested address family = %x, want IPv6", requestedFamily)
+			return
+		}
+		if allocate.attr(stunAttrAdditionalFamily) != nil {
+			serverErr <- fmt.Errorf("IPv6 allocation unexpectedly requested dual families")
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		if err := writeAll(server, stunBuildMsg(stunAllocateOK, allocate.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+			stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("2001:db8::100"), 50000, allocate.transactionID)),
+			stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.100"), 40000, allocate.transactionID)),
 		)); err != nil {
 			serverErr <- err
 			return
 		}
 
-		msgType, tid, attrs, err = stunReadMsg(server)
+		permission, err := stunReadMessage(server)
 		if err != nil {
 			serverErr <- err
 			return
 		}
-		if msgType != stunRefreshReq || !bytes.Equal(attrs[stunAttrNonce], []byte("new-nonce")) {
-			serverErr <- fmt.Errorf("retried refresh did not use new nonce")
+		permissionIP, _ := stunParseXorPeerAddr(permission.attr(stunAttrXorPeer), permission.transactionID)
+		if permission.messageType != stunPermReq || !permissionIP.Equal(peerIP) {
+			serverErr <- fmt.Errorf("unexpected IPv6 permission peer %s", permissionIP)
+			return
+		}
+		if err := writeAll(server, stunBuildMsg(stunPermOK, permission.transactionID)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		indication, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		indicationIP, indicationPort := stunParseXorPeerAddr(indication.attr(stunAttrXorPeer), indication.transactionID)
+		if indication.messageType != stunSendInd || !indicationIP.Equal(peerIP) || indicationPort != 53 {
+			serverErr <- fmt.Errorf("unexpected IPv6 Send Indication peer %s:%d", indicationIP, indicationPort)
+			return
+		}
+
+		deletion, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if deletion.messageType != stunRefreshReq || !bytes.Equal(deletion.attr(stunAttrLifetime), []byte{0, 0, 0, 0}) {
+			serverErr <- fmt.Errorf("close did not send Refresh(LIFETIME=0)")
+			return
+		}
+		serverErr <- writeAll(server, stunBuildMsg(stunRefreshOK, deletion.transactionID,
+			stunBuildAttr(stunAttrLifetime, []byte{0, 0, 0, 0}),
+		))
+	}()
+
+	var err error
+	packetConn, err = turn.turnAllocateUDP(context.Background(), client, stunAddressFamilyIPv6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packetConn.WriteTo([]byte("payload"), &net.UDPAddr{IP: peerIP, Port: 53}); err != nil {
+		t.Fatal(err)
+	}
+	if err := packetConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	packetConn = nil
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnAllocateUDPRequestsDualFamiliesByDefault(t *testing.T) {
+	client, server := net.Pipe()
+	turn := &Turn{Base: &Base{prefer: C.DualStack}}
+	serverErr := make(chan error, 1)
+	go func() {
+		allocate, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		additionalFamily := allocate.attr(stunAttrAdditionalFamily)
+		if allocate.attr(stunAttrReqFamily) != nil || len(additionalFamily) != 4 || additionalFamily[0] != stunAddressFamilyIPv6 {
+			serverErr <- fmt.Errorf("allocate family attributes requested=%x additional=%x, want additional IPv6", allocate.attr(stunAttrReqFamily), additionalFamily)
 			return
 		}
 		lifetime := make([]byte, 4)
 		binary.BigEndian.PutUint32(lifetime, 600)
-		if _, err := server.Write(stunBuildMsg(stunRefreshOK, tid, stunBuildAttr(stunAttrLifetime, lifetime))); err != nil {
+		if err := writeAll(server, stunBuildMsg(stunAllocateOK, allocate.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+			stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("192.0.2.100"), 50000, allocate.transactionID)),
+			stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.101"), 40000, allocate.transactionID)),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		deletion, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if deletion.messageType != stunRefreshReq || !bytes.Equal(deletion.attr(stunAttrLifetime), []byte{0, 0, 0, 0}) {
+			serverErr <- fmt.Errorf("close did not send Refresh(LIFETIME=0)")
+			return
+		}
+		serverErr <- writeAll(server, stunBuildMsg(stunRefreshOK, deletion.transactionID,
+			stunBuildAttr(stunAttrLifetime, []byte{0, 0, 0, 0}),
+		))
+	}()
+
+	packetConn, err := turn.turnAllocateUDP(context.Background(), client, 0)
+	if err != nil {
+		_ = server.Close()
+		t.Fatal(err)
+	}
+	if err := packetConn.Close(); err != nil {
+		_ = server.Close()
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		_ = server.Close()
+		t.Fatal(err)
+	}
+	_ = server.Close()
+}
+
+func TestTurnPacketConnCoalescesConcurrentPermissionCreation(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	packetConn := newTurnPacketConn(control, turnAddressFamilyIPv4)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = packetConn.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		permission, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if permission.messageType != stunPermReq {
+			serverErr <- fmt.Errorf("first message type 0x%04x, want CreatePermission", permission.messageType)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		if err := writeAll(server, stunBuildMsg(stunPermOK, permission.transactionID)); err != nil {
+			serverErr <- err
+			return
+		}
+		for i := 0; i < 2; i++ {
+			message, err := stunReadMessage(server)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if message.messageType != stunSendInd {
+				serverErr <- fmt.Errorf("message type 0x%04x, want Send Indication", message.messageType)
+				return
+			}
+		}
+		serverErr <- nil
+	}()
+
+	peer := &net.UDPAddr{IP: net.ParseIP("192.0.2.25"), Port: 53}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			_, err := packetConn.WriteTo([]byte("payload"), peer)
+			results <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < 2; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnPacketConnRetriesFailedPermission(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	packetConn := newTurnPacketConn(control, turnAddressFamilyIPv4)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = packetConn.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		first, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if err := writeAll(server, stunBuildMsg(stunPermErr, first.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 3}),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+		second, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if second.messageType != stunPermReq {
+			serverErr <- fmt.Errorf("retry type 0x%04x, want CreatePermission", second.messageType)
+			return
+		}
+		if err := writeAll(server, stunBuildMsg(stunPermOK, second.transactionID)); err != nil {
+			serverErr <- err
+			return
+		}
+		if _, err := stunReadMessage(server); err != nil {
 			serverErr <- err
 			return
 		}
 		serverErr <- nil
 	}()
 
-	if _, err := control.refreshAllocation(10 * time.Minute); err != nil {
-		t.Fatal(err)
+	peer := &net.UDPAddr{IP: net.ParseIP("192.0.2.30"), Port: 53}
+	if _, err := packetConn.WriteTo([]byte("first"), peer); err == nil || !strings.Contains(err.Error(), "failed (403)") {
+		t.Fatalf("first WriteTo error = %v, want 403", err)
+	}
+	if _, err := packetConn.WriteTo([]byte("second"), peer); err != nil {
+		t.Fatalf("second WriteTo: %v", err)
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTurnPacketConnReadDeadlineIsRecoverable(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	packetConn := newTurnPacketConn(control, turnAddressFamilyIPv4)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = packetConn.Close()
+	})
+
+	if err := packetConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	if _, _, err := packetConn.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFrom error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-control.done:
+		t.Fatal("read deadline closed the TURN control connection")
+	default:
+	}
+
+	if err := packetConn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	wantAddr := &net.UDPAddr{IP: net.ParseIP("192.0.2.40"), Port: 1234}
+	packetConn.recvCh <- turnUDPPacket{data: []byte("ok"), addr: wantAddr}
+	n, addr, err := packetConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(buf[:n]) != "ok" || addr.String() != wantAddr.String() {
+		t.Fatalf("ReadFrom = %q from %v, want ok from %v", buf[:n], addr, wantAddr)
+	}
+}
+
+func TestTurnPacketConnMaintainsAllocation(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	packetConn := newTurnPacketConn(control, turnAddressFamilyIPv4)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = packetConn.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if request.messageType != stunRefreshReq {
+			serverErr <- fmt.Errorf("message type 0x%04x, want Refresh", request.messageType)
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 2)
+		serverErr <- writeAll(server, stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+		))
+	}()
+
+	go packetConn.maintain(100 * time.Millisecond)
+	select {
+	case err := <-serverErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("allocation was not refreshed before its lifetime expired")
+	}
+}
+
+func TestTurnPacketConnRefreshesActivePermission(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	packetConn := newTurnPacketConn(control, turnAddressFamilyIPv4)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = packetConn.Close()
+	})
+
+	ip := net.ParseIP("192.0.2.50").To4()
+	packetConn.perms[ip.String()] = &turnPermission{
+		ip:         ip,
+		expiresAt:  time.Now().Add(time.Minute),
+		lastUsedAt: time.Now(),
+	}
+	serverErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if request.messageType != stunPermReq {
+			serverErr <- fmt.Errorf("message type 0x%04x, want CreatePermission", request.messageType)
+			return
+		}
+		peerIP, _ := stunParseXorPeerAddr(request.attr(stunAttrXorPeer), request.transactionID)
+		if !peerIP.Equal(ip) {
+			serverErr <- fmt.Errorf("permission peer %s, want %s", peerIP, ip)
+			return
+		}
+		serverErr <- writeAll(server, stunBuildMsg(stunPermOK, request.transactionID))
+	}()
+
+	packetConn.refreshActivePermissions()
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	packetConn.permsMu.Lock()
+	permission := packetConn.perms[ip.String()]
+	remaining := time.Until(permission.expiresAt)
+	packetConn.permsMu.Unlock()
+	if remaining < turnPermissionLifetime-time.Second {
+		t.Fatalf("permission lifetime after refresh = %s, want about %s", remaining, turnPermissionLifetime)
+	}
+}
+
+func TestValidateAllocateResponseRequiresIPv4Addresses(t *testing.T) {
+	tid := stunNewTxnID()
+	lifetime := make([]byte, 4)
+	binary.BigEndian.PutUint32(lifetime, 600)
+	message := stunBuildMsg(stunAllocateOK, tid,
+		stunBuildAttr(stunAttrLifetime, lifetime),
+		stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("2001:db8::1"), 50000, tid)),
+		stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.60"), 40000, tid)),
+	)
+	response, err := stunReadMessage(bytes.NewReader(message))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateAllocateResponse(response, stunAddressFamilyIPv4); err == nil || !strings.Contains(err.Error(), "XOR-RELAYED-ADDRESS") {
+		t.Fatalf("validateAllocateResponse error = %v, want IPv4 relay error", err)
+	}
+}
+
+func TestValidateAllocateResponseAcceptsDualRelayFamilies(t *testing.T) {
+	tid := stunNewTxnID()
+	lifetime := make([]byte, 4)
+	binary.BigEndian.PutUint32(lifetime, 600)
+	message := stunBuildMsg(stunAllocateOK, tid,
+		stunBuildAttr(stunAttrLifetime, lifetime),
+		stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("192.0.2.61"), 50000, tid)),
+		stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("2001:db8::61"), 50001, tid)),
+		stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.60"), 40000, tid)),
+	)
+	response, err := stunReadMessage(bytes.NewReader(message))
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocation, err := validateAllocateResponse(response, stunAddressFamilyIPv6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !allocation.families.contains(stunAddressFamilyIPv4) || !allocation.families.contains(stunAddressFamilyIPv6) {
+		t.Fatalf("relay families = %02b, want IPv4 and IPv6", allocation.families)
+	}
+}
+
+func TestTurnRequiredAddressFamilyRejectsOnlyModeConflict(t *testing.T) {
+	turn := &Turn{Base: &Base{prefer: C.IPv4Only}}
+	metadata := &C.Metadata{DstIP: netip.MustParseAddr("2001:db8::1")}
+	if _, err := turn.requiredAddressFamily(metadata); err == nil || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("requiredAddressFamily error = %v, want address-family conflict", err)
+	}
+
+	turn.prefer = C.IPv6Only
+	metadata.DstIP = netip.MustParseAddr("192.0.2.1")
+	if _, err := turn.requiredAddressFamily(metadata); err == nil || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("requiredAddressFamily error = %v, want address-family conflict", err)
 	}
 }
 
@@ -159,6 +903,9 @@ func TestTurnControlRefreshInterval(t *testing.T) {
 	}
 	if got := turnControlRefreshInterval(time.Minute, 2*time.Minute); got != 30*time.Second {
 		t.Fatalf("interval %s, want 30s", got)
+	}
+	if got := turnControlRefreshInterval(time.Second, 0); got != 500*time.Millisecond {
+		t.Fatalf("interval %s, want 500ms", got)
 	}
 }
 
@@ -179,7 +926,8 @@ func TestTurnDataConnCloseWriteAndUpstream(t *testing.T) {
 	defer ctrlServer.Close()
 
 	upstream := &closeWriteTestConn{Conn: dataClient}
-	conn := newTurnDataConn(upstream, ctrlClient)
+	control := newTurnControl(ctrlClient, "", "")
+	conn := newTurnDataConn(upstream, control)
 	if conn.Upstream() != upstream {
 		t.Fatal("Upstream did not return the wrapped data connection")
 	}
@@ -194,7 +942,25 @@ func TestTurnDataConnCloseWriteAndUpstream(t *testing.T) {
 		t.Fatal("CloseWrite unexpectedly closed the TURN control connection")
 	default:
 	}
+	deleteErr := make(chan error, 1)
+	go func() {
+		request, err := stunReadMessage(ctrlServer)
+		if err != nil {
+			deleteErr <- err
+			return
+		}
+		if request.messageType != stunRefreshReq || !bytes.Equal(request.attr(stunAttrLifetime), []byte{0, 0, 0, 0}) {
+			deleteErr <- fmt.Errorf("Close did not send Refresh(LIFETIME=0)")
+			return
+		}
+		deleteErr <- writeAll(ctrlServer, stunBuildMsg(stunRefreshOK, request.transactionID,
+			stunBuildAttr(stunAttrLifetime, []byte{0, 0, 0, 0}),
+		))
+	}()
 	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-deleteErr; err != nil {
 		t.Fatal(err)
 	}
 }
