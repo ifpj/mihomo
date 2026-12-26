@@ -8,14 +8,18 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/tls"
 )
 
 func TestStunXorPeerAddrIPv6RoundTrip(t *testing.T) {
@@ -30,6 +34,286 @@ func TestStunXorPeerAddrIPv6RoundTrip(t *testing.T) {
 	}
 	if gotPort != wantPort {
 		t.Fatalf("decoded port %d, want %d", gotPort, wantPort)
+	}
+}
+
+func newTurnTLSTestListener(t *testing.T) (net.Listener, string, int) {
+	t.Helper()
+	certificatePEM, privateKeyPEM, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := tls.X509KeyPair([]byte(certificatePEM), []byte(privateKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		NextProtos:   []string{turnTLSALPN},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	host, portValue, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listener, host, port
+}
+
+func requireTurnTLSState(conn net.Conn) error {
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return fmt.Errorf("connection type %T is not TLS", conn)
+	}
+	state := tlsConn.ConnectionState()
+	if state.NegotiatedProtocol != turnTLSALPN {
+		return fmt.Errorf("negotiated ALPN %q, want %q", state.NegotiatedProtocol, turnTLSALPN)
+	}
+	if state.ServerName != "turn.test" {
+		return fmt.Errorf("received SNI %q, want turn.test", state.ServerName)
+	}
+	return nil
+}
+
+func TestTurnTLSControlAndDataConnections(t *testing.T) {
+	listener, host, port := newTurnTLSTestListener(t)
+	serverErr := make(chan error, 1)
+	go func() {
+		controlConn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer controlConn.Close()
+		_ = controlConn.SetDeadline(time.Now().Add(10 * time.Second))
+
+		allocate, err := stunReadMessage(controlConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if err := requireTurnTLSState(controlConn); err != nil {
+			serverErr <- fmt.Errorf("control connection: %w", err)
+			return
+		}
+		if transport := allocate.attr(stunAttrReqTran); allocate.messageType != stunAllocateReq || len(transport) != 4 || transport[0] != 6 {
+			serverErr <- fmt.Errorf("unexpected TCP Allocate request")
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		if err := writeAll(controlConn, stunBuildMsg(stunAllocateOK, allocate.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+			stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("192.0.2.100"), 50000, allocate.transactionID)),
+			stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.101"), 40000, allocate.transactionID)),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		permission, err := stunReadMessage(controlConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if permission.messageType != stunPermReq {
+			serverErr <- fmt.Errorf("message type 0x%04x, want CreatePermission", permission.messageType)
+			return
+		}
+		if err := writeAll(controlConn, stunBuildMsg(stunPermOK, permission.transactionID)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		connect, err := stunReadMessage(controlConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if connect.messageType != stunConnReq {
+			serverErr <- fmt.Errorf("message type 0x%04x, want Connect", connect.messageType)
+			return
+		}
+		connectionID := []byte{1, 2, 3, 4}
+		if err := writeAll(controlConn, stunBuildMsg(stunConnOK, connect.transactionID,
+			stunBuildAttr(stunAttrConnID, connectionID),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		dataConn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer dataConn.Close()
+		_ = dataConn.SetDeadline(time.Now().Add(10 * time.Second))
+		bind, err := stunReadMessage(dataConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if err := requireTurnTLSState(dataConn); err != nil {
+			serverErr <- fmt.Errorf("data connection: %w", err)
+			return
+		}
+		if bind.messageType != stunBindReq || !bytes.Equal(bind.attr(stunAttrConnID), connectionID) {
+			serverErr <- fmt.Errorf("unexpected ConnectionBind request")
+			return
+		}
+		if err := writeAll(dataConn, stunBuildMsg(stunBindOK, bind.transactionID)); err != nil {
+			serverErr <- err
+			return
+		}
+		payload := make([]byte, 4)
+		if _, err := io.ReadFull(dataConn, payload); err != nil {
+			serverErr <- err
+			return
+		}
+		if !bytes.Equal(payload, []byte("ping")) {
+			serverErr <- fmt.Errorf("application payload = %q, want ping", payload)
+			return
+		}
+		if err := writeAll(dataConn, []byte("pong")); err != nil {
+			serverErr <- err
+			return
+		}
+
+		deletion, err := stunReadMessage(controlConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if deletion.messageType != stunRefreshReq || !bytes.Equal(deletion.attr(stunAttrLifetime), []byte{0, 0, 0, 0}) {
+			serverErr <- fmt.Errorf("close did not send Refresh(LIFETIME=0)")
+			return
+		}
+		serverErr <- writeAll(controlConn, stunBuildMsg(stunRefreshOK, deletion.transactionID,
+			stunBuildAttr(stunAttrLifetime, []byte{0, 0, 0, 0}),
+		))
+	}()
+
+	turn, err := NewTurn(TurnOption{
+		Name:           "turn-tls-test",
+		Server:         host,
+		Port:           port,
+		TLS:            true,
+		SNI:            "turn.test",
+		SkipCertVerify: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.tlsConfig == nil || len(turn.tlsConfig.NextProtos) != 1 || turn.tlsConfig.NextProtos[0] != turnTLSALPN {
+		t.Fatalf("TURN TLS did not configure the default ALPN")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := turn.DialContext(ctx, &C.Metadata{
+		DstIP:   netip.MustParseAddr("192.0.2.20"),
+		DstPort: 443,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, 4)
+	if _, err := io.ReadFull(conn, response); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(response, []byte("pong")) {
+		t.Fatalf("application response = %q, want pong", response)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnTLSUDPAllocation(t *testing.T) {
+	listener, host, port := newTurnTLSTestListener(t)
+	serverErr := make(chan error, 1)
+	go func() {
+		controlConn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer controlConn.Close()
+		_ = controlConn.SetDeadline(time.Now().Add(10 * time.Second))
+		allocate, err := stunReadMessage(controlConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if err := requireTurnTLSState(controlConn); err != nil {
+			serverErr <- err
+			return
+		}
+		if transport := allocate.attr(stunAttrReqTran); allocate.messageType != stunAllocateReq || len(transport) != 4 || transport[0] != 17 {
+			serverErr <- fmt.Errorf("unexpected UDP Allocate request")
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		if err := writeAll(controlConn, stunBuildMsg(stunAllocateOK, allocate.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+			stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("192.0.2.100"), 50000, allocate.transactionID)),
+			stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.101"), 40000, allocate.transactionID)),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+		deletion, err := stunReadMessage(controlConn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if deletion.messageType != stunRefreshReq || !bytes.Equal(deletion.attr(stunAttrLifetime), []byte{0, 0, 0, 0}) {
+			serverErr <- fmt.Errorf("close did not send Refresh(LIFETIME=0)")
+			return
+		}
+		serverErr <- writeAll(controlConn, stunBuildMsg(stunRefreshOK, deletion.transactionID,
+			stunBuildAttr(stunAttrLifetime, []byte{0, 0, 0, 0}),
+		))
+	}()
+
+	turn, err := NewTurn(TurnOption{
+		Name:           "turn-tls-udp-test",
+		Server:         host,
+		Port:           port,
+		TLS:            true,
+		SNI:            "turn.test",
+		SkipCertVerify: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	packetConn, err := turn.ListenPacketContext(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := packetConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
 	}
 }
 

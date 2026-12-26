@@ -21,9 +21,11 @@ import (
 	"unicode/utf8"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
+	"github.com/metacubex/tls"
 	"golang.org/x/text/secure/precis"
 )
 
@@ -80,6 +82,7 @@ const (
 	turnPermissionSweepInterval   = time.Minute
 	turnControlRequestTimeout     = 30 * time.Second
 	turnAllocationDeleteTimeout   = time.Second
+	turnTLSALPN                   = "stun.turn"
 )
 
 const (
@@ -118,16 +121,25 @@ type Turn struct {
 	option      *TurnOption
 	user        string
 	pass        string
+	tlsConfig   *tls.Config
 	dnsResolver resolver.Resolver
 }
 
 type TurnOption struct {
 	BasicOption
-	Name     string `proxy:"name"`
-	Server   string `proxy:"server"`
-	Port     int    `proxy:"port"`
-	UserName string `proxy:"username,omitempty"`
-	Password string `proxy:"password,omitempty"`
+	Name           string   `proxy:"name"`
+	Server         string   `proxy:"server"`
+	Port           int      `proxy:"port"`
+	UserName       string   `proxy:"username,omitempty"`
+	Password       string   `proxy:"password,omitempty"`
+	TLS            bool     `proxy:"tls,omitempty"`
+	SNI            string   `proxy:"sni,omitempty"`
+	SkipCertVerify bool     `proxy:"skip-cert-verify,omitempty"`
+	NameCertVerify string   `proxy:"name-cert-verify,omitempty"`
+	Fingerprint    string   `proxy:"fingerprint,omitempty"`
+	Certificate    string   `proxy:"certificate,omitempty"`
+	PrivateKey     string   `proxy:"private-key,omitempty"`
+	ALPN           []string `proxy:"alpn,omitempty"`
 }
 
 // DialContext implements C.ProxyAdapter
@@ -155,6 +167,10 @@ func (t *Turn) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Me
 		done := N.SetupContextForConn(ctx, c)
 		defer done(&err)
 	}
+	c, err = t.wrapServerTLS(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 
 	targetIP, err := t.resolveTargetIP(ctx, metadata)
 	if err != nil {
@@ -171,6 +187,30 @@ func (t *Turn) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+func (t *Turn) wrapServerTLS(ctx context.Context, conn net.Conn) (net.Conn, error) {
+	if t.tlsConfig == nil {
+		return conn, nil
+	}
+	tlsConn := tls.Client(conn, t.tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, fmt.Errorf("turn: TLS handshake with %s: %w", t.addr, err)
+	}
+	return tlsConn, nil
+}
+
+func (t *Turn) dialServerContext(ctx context.Context) (net.Conn, error) {
+	conn, err := t.dialer.DialContext(ctx, "tcp", t.addr)
+	if err != nil {
+		return nil, fmt.Errorf("%s connect error: %w", t.addr, err)
+	}
+	tlsConn, err := t.wrapServerTLS(ctx, conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
+}
+
 // ListenPacketContext implements C.ProxyAdapter using TURN UDP allocation (RFC 5766).
 func (t *Turn) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if metadata != nil && !metadata.Resolved() {
@@ -183,9 +223,9 @@ func (t *Turn) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 		return nil, err
 	}
 
-	c, err := t.dialer.DialContext(ctx, "tcp", t.addr)
+	c, err := t.dialServerContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %w", t.addr, err)
+		return nil, err
 	}
 
 	pc, err := t.turnAllocateUDP(ctx, c, requiredFamily)
@@ -755,6 +795,32 @@ func (p *turnPacketConn) SetWriteDeadline(t time.Time) error {
 
 func NewTurn(option TurnOption) (*Turn, error) {
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
+	var tlsConfig *tls.Config
+	if option.TLS {
+		serverName := option.Server
+		if option.SNI != "" {
+			serverName = option.SNI
+		}
+		alpn := option.ALPN
+		if len(alpn) == 0 {
+			alpn = []string{turnTLSALPN}
+		}
+		var err error
+		tlsConfig, err = ca.GetTLSConfig(ca.Option{
+			TLSConfig: &tls.Config{
+				ServerName:         serverName,
+				InsecureSkipVerify: option.SkipCertVerify,
+				NextProtos:         append([]string(nil), alpn...),
+			},
+			Fingerprint:    option.Fingerprint,
+			NameCertVerify: option.NameCertVerify,
+			Certificate:    option.Certificate,
+			PrivateKey:     option.PrivateKey,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("turn: TLS configuration: %w", err)
+		}
+	}
 
 	outbound := &Turn{
 		Base: &Base{
@@ -769,9 +835,10 @@ func NewTurn(option TurnOption) (*Turn, error) {
 			rmark:  option.RoutingMark,
 			prefer: option.IPVersion,
 		},
-		option: &option,
-		user:   option.UserName,
-		pass:   option.Password,
+		option:    &option,
+		user:      option.UserName,
+		pass:      option.Password,
+		tlsConfig: tlsConfig,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
@@ -927,7 +994,7 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 	}
 
 	// Step 2: Open data connection and perform ConnectionBind
-	dataConn, err := t.dialer.DialContext(ctx, "tcp", t.addr)
+	dataConn, err := t.dialServerContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("turn: dial data connection: %w", err)
 	}

@@ -408,6 +408,24 @@ proxies: # socks5
     # private-key: ./client.key # 证书对应的私钥 PEM 格式，或者私钥路径
     # ip-version: dual
 
+  # TURN / TURN over TLS（RFC 8656、RFC 6062）
+  - name: "turn"
+    type: turn
+    server: turn.example.com
+    port: 3478 # TURN over TLS 通常使用 5349
+    # username: username
+    # password: password
+    # tls: true # 开启 TURN over TLS（turns:）
+    # sni: turn.example.com # 留空时使用 server
+    # skip-cert-verify: false
+    # name-cert-verify: example.com # 仅修改证书 DNSName 校验目标，不修改 SNI
+    # fingerprint: xxxx # 服务端证书 SHA-256 指纹
+    # 下面两项如果填写则开启 mTLS（需要同时填写）
+    # certificate: ./client.crt # 证书 PEM 格式，或者证书路径
+    # private-key: ./client.key # 证书对应的私钥 PEM 格式，或者私钥路径
+    # alpn: [stun.turn] # 留空时 TLS 默认使用 TURN 标准 ALPN
+    # ip-version: dual
+
   # SSTP（严格参考 Softether.js 的最小实现）
   # 限制：仅支持 TCP、仅支持 IPv4 目标、不支持 UDP、仅支持 PAP 认证
   - name: "sstp"
