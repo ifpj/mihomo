@@ -82,6 +82,9 @@ const (
 	turnPermissionSweepInterval   = time.Minute
 	turnControlRequestTimeout     = 30 * time.Second
 	turnAllocationDeleteTimeout   = time.Second
+	turnServerErrorRetryInterval  = 100 * time.Millisecond
+	turnServerErrorMaxRetries     = 2
+	turnTLSSessionCacheSize       = 8
 	turnTLSALPN                   = "stun.turn"
 )
 
@@ -811,6 +814,7 @@ func NewTurn(option TurnOption) (*Turn, error) {
 				ServerName:         serverName,
 				InsecureSkipVerify: option.SkipCertVerify,
 				NextProtos:         append([]string(nil), alpn...),
+				ClientSessionCache: tls.NewLRUClientSessionCache(turnTLSSessionCacheSize),
 			},
 			Fingerprint:    option.Fingerprint,
 			NameCertVerify: option.NameCertVerify,
@@ -1239,7 +1243,9 @@ func (c *turnControl) request(ctx context.Context, requestType, successType, err
 func (c *turnControl) requestLocked(ctx context.Context, requestType, successType, errorType uint16, buildAttrs func([12]byte) [][]byte) (*stunMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, turnControlRequestTimeout)
 	defer cancel()
-	for attempt := 0; attempt < 3; attempt++ {
+	authRetries := 0
+	serverErrorRetries := 0
+	for {
 		tid := stunNewTxnID()
 		attrs := buildAttrs(tid)
 		authenticated := c.key != nil
@@ -1278,9 +1284,27 @@ func (c *turnControl) requestLocked(ctx context.Context, requestType, successTyp
 			if responseCode == 401 && authenticated {
 				return nil, &turnResponseError{requestType: requestType, code: responseCode}
 			}
-			if (responseCode == 401 || responseCode == 438) && attempt < 2 {
+			if (responseCode == 401 || responseCode == 438) && authRetries < 2 {
 				if err := c.updateAuthLocked(response); err != nil {
 					return nil, err
+				}
+				authRetries++
+				continue
+			}
+			if responseCode == 500 && serverErrorRetries < turnServerErrorMaxRetries {
+				delay := turnServerErrorRetryInterval << serverErrorRetries
+				serverErrorRetries++
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return nil, fmt.Errorf("turn: control request 0x%04x retry after server error: %w", requestType, ctx.Err())
 				}
 				continue
 			}
@@ -1289,7 +1313,6 @@ func (c *turnControl) requestLocked(ctx context.Context, requestType, successTyp
 			return nil, fmt.Errorf("turn: unexpected control response 0x%04x for request 0x%04x", response.messageType, requestType)
 		}
 	}
-	return nil, fmt.Errorf("turn: control request 0x%04x authentication retry failed", requestType)
 }
 
 func (c *turnControl) roundTripLocked(ctx context.Context, tid [12]byte, request []byte) (*stunMessage, error) {

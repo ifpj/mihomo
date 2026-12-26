@@ -164,6 +164,10 @@ func TestTurnTLSControlAndDataConnections(t *testing.T) {
 			serverErr <- fmt.Errorf("data connection: %w", err)
 			return
 		}
+		if !dataConn.(*tls.Conn).ConnectionState().DidResume {
+			serverErr <- fmt.Errorf("data connection did not resume the control connection TLS session")
+			return
+		}
 		if bind.messageType != stunBindReq || !bytes.Equal(bind.attr(stunAttrConnID), connectionID) {
 			serverErr <- fmt.Errorf("unexpected ConnectionBind request")
 			return
@@ -213,6 +217,9 @@ func TestTurnTLSControlAndDataConnections(t *testing.T) {
 	}
 	if turn.tlsConfig == nil || len(turn.tlsConfig.NextProtos) != 1 || turn.tlsConfig.NextProtos[0] != turnTLSALPN {
 		t.Fatalf("TURN TLS did not configure the default ALPN")
+	}
+	if turn.tlsConfig.ClientSessionCache == nil {
+		t.Fatal("TURN TLS did not configure a client session cache")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -469,6 +476,93 @@ func TestTurnControlAuthenticatesAndRetriesStaleNonce(t *testing.T) {
 
 	if _, err := control.refreshAllocation(context.Background(), 10*time.Minute); err != nil {
 		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnControlRetriesTemporaryServerError(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		for attempt := 0; attempt <= turnServerErrorMaxRetries; attempt++ {
+			request, err := stunReadMessage(server)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if request.messageType != stunRefreshReq {
+				serverErr <- fmt.Errorf("request type 0x%04x, want Refresh", request.messageType)
+				return
+			}
+			if attempt < turnServerErrorMaxRetries {
+				if err := writeAll(server, stunBuildMsg(stunRefreshErr, request.transactionID,
+					stunBuildAttr(stunAttrErrCode, []byte{0, 0, 5, 0}),
+				)); err != nil {
+					serverErr <- err
+					return
+				}
+				continue
+			}
+
+			lifetime := make([]byte, 4)
+			binary.BigEndian.PutUint32(lifetime, 600)
+			serverErr <- writeAll(server, stunBuildMsg(stunRefreshOK, request.transactionID,
+				stunBuildAttr(stunAttrLifetime, lifetime),
+			))
+			return
+		}
+	}()
+
+	lifetime, err := control.refreshAllocation(context.Background(), 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lifetime != 10*time.Minute {
+		t.Fatalf("refreshed lifetime %s, want 10m", lifetime)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTurnControlLimitsTemporaryServerErrorRetries(t *testing.T) {
+	client, server := net.Pipe()
+	control := newTurnControl(client, "", "")
+	t.Cleanup(func() {
+		_ = control.Close()
+		_ = server.Close()
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		for attempt := 0; attempt <= turnServerErrorMaxRetries; attempt++ {
+			request, err := stunReadMessage(server)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if err := writeAll(server, stunBuildMsg(stunRefreshErr, request.transactionID,
+				stunBuildAttr(stunAttrErrCode, []byte{0, 0, 5, 0}),
+			)); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+		serverErr <- nil
+	}()
+
+	_, err := control.refreshAllocation(context.Background(), 10*time.Minute)
+	var responseErr *turnResponseError
+	if !errors.As(err, &responseErr) || responseErr.code != 500 {
+		t.Fatalf("refresh error = %v, want TURN 500 response error", err)
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatal(err)
