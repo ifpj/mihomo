@@ -28,8 +28,12 @@ const (
 	stunAllocateReq uint16 = 0x0003
 	stunAllocateOK  uint16 = 0x0103
 	stunAllocateErr uint16 = 0x0113
+	stunRefreshReq  uint16 = 0x0004
+	stunRefreshOK   uint16 = 0x0104
+	stunRefreshErr  uint16 = 0x0114
 	stunPermReq     uint16 = 0x0008
 	stunPermOK      uint16 = 0x0108
+	stunPermErr     uint16 = 0x0118
 	stunConnReq     uint16 = 0x000A
 	stunConnOK      uint16 = 0x010A
 	stunBindReq     uint16 = 0x000B
@@ -43,12 +47,19 @@ const (
 	stunAttrUsername uint16 = 0x0006
 	stunAttrMsgIntg  uint16 = 0x0008
 	stunAttrErrCode  uint16 = 0x0009
+	stunAttrLifetime uint16 = 0x000D
 	stunAttrXorPeer  uint16 = 0x0012
 	stunAttrData     uint16 = 0x0013
 	stunAttrRealm    uint16 = 0x0014
 	stunAttrNonce    uint16 = 0x0015
 	stunAttrReqTran  uint16 = 0x0019
 	stunAttrConnID   uint16 = 0x002A
+)
+
+const (
+	turnDefaultAllocationLifetime = 10 * time.Minute
+	turnPermissionRefreshInterval = 2 * time.Minute
+	turnControlRequestTimeout     = 30 * time.Second
 )
 
 type Turn struct {
@@ -136,7 +147,7 @@ func (t *Turn) turnAllocateUDP(ctx context.Context, ctrlConn net.Conn) (net.Pack
 		return nil, fmt.Errorf("turn udp: send allocate: %w", err)
 	}
 
-	msgType, attrs, err := stunReadMsg(ctrlConn)
+	msgType, _, attrs, err := stunReadMsg(ctrlConn)
 	if err != nil {
 		return nil, fmt.Errorf("turn udp: read allocate response: %w", err)
 	}
@@ -161,7 +172,7 @@ func (t *Turn) turnAllocateUDP(ctx context.Context, ctrlConn net.Conn) (net.Pack
 		if _, err := ctrlConn.Write(am); err != nil {
 			return nil, fmt.Errorf("turn udp: send auth allocate: %w", err)
 		}
-		if msgType, _, err = stunReadMsg(ctrlConn); err != nil {
+		if msgType, _, _, err = stunReadMsg(ctrlConn); err != nil {
 			return nil, fmt.Errorf("turn udp: read auth allocate response: %w", err)
 		}
 		if msgType != stunAllocateOK {
@@ -205,7 +216,7 @@ type turnPacketConn struct {
 
 func (p *turnPacketConn) readLoop() {
 	for {
-		msgType, attrs, err := stunReadMsg(p.ctrlConn)
+		msgType, tid, attrs, err := stunReadMsg(p.ctrlConn)
 		if err != nil {
 			p.Close()
 			return
@@ -218,7 +229,7 @@ func (p *turnPacketConn) readLoop() {
 			}
 			var addr net.Addr
 			if peerVal != nil {
-				ip, port := stunParseXorPeerAddr(peerVal)
+				ip, port := stunParseXorPeerAddr(peerVal, tid)
 				if ip != nil {
 					addr = &net.UDPAddr{IP: ip, Port: int(port)}
 				}
@@ -369,34 +380,31 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 		return nil, fmt.Errorf("turn: send allocate: %w", err)
 	}
 
-	msgType, attrs, err := stunReadMsg(ctrlConn)
+	msgType, _, attrs, err := stunReadMsg(ctrlConn)
 	if err != nil {
 		return nil, fmt.Errorf("turn: read allocate response: %w", err)
 	}
 
-	var key []byte
-	var authAttrs [][]byte
+	control := &turnControl{
+		conn:       ctrlConn,
+		user:       t.user,
+		pass:       t.pass,
+		targetIP:   append(net.IP(nil), targetIP...),
+		targetPort: targetPort,
+	}
 
 	switch {
 	case msgType == stunAllocateErr && t.user != "" && stunParseErrCode(attrs[stunAttrErrCode]) == 401:
-		// 401 Unauthorized - compute long-term credential key: MD5(user:realm:pass)
-		realm := string(attrs[stunAttrRealm])
-		nonce := attrs[stunAttrNonce]
-		h := md5.Sum([]byte(t.user + ":" + realm + ":" + t.pass))
-		key = h[:]
-
-		authAttrs = [][]byte{
-			stunBuildAttr(stunAttrUsername, []byte(t.user)),
-			stunBuildAttr(stunAttrRealm, []byte(realm)),
-			stunBuildAttr(stunAttrNonce, nonce),
+		if err := control.updateAuth(attrs); err != nil {
+			return nil, err
 		}
 
 		// Pipeline: authenticated Allocate + CreatePermission + Connect
 		am := stunSign(stunBuildMsg(stunAllocateReq, stunNewTxnID(),
-			append([][]byte{stunBuildAttr(stunAttrReqTran, transportVal)}, authAttrs...)...,
-		), key)
-		pm := t.buildPeerMsg(stunPermReq, targetIP, targetPort, key, authAttrs)
-		cm := t.buildPeerMsg(stunConnReq, targetIP, targetPort, key, authAttrs)
+			append([][]byte{stunBuildAttr(stunAttrReqTran, transportVal)}, control.authAttrs()...)...,
+		), control.key)
+		pm := t.buildPeerMsg(stunPermReq, targetIP, targetPort, control.key, control.authAttrs())
+		cm := t.buildPeerMsg(stunConnReq, targetIP, targetPort, control.key, control.authAttrs())
 		if pm == nil || cm == nil {
 			return nil, fmt.Errorf("turn: unsupported target address format")
 		}
@@ -410,7 +418,7 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 		}
 
 		// Read Allocate OK
-		if msgType, _, err = stunReadMsg(ctrlConn); err != nil {
+		if msgType, _, attrs, err = stunReadMsg(ctrlConn); err != nil {
 			return nil, fmt.Errorf("turn: read allocate ok: %w", err)
 		}
 		if msgType != stunAllocateOK {
@@ -435,9 +443,10 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 	default:
 		return nil, fmt.Errorf("turn: unexpected allocate response (0x%04x)", msgType)
 	}
+	allocationLifetime := stunParseLifetime(attrs, turnDefaultAllocationLifetime)
 
 	// Read CreatePermission OK
-	if msgType, _, err = stunReadMsg(ctrlConn); err != nil {
+	if msgType, _, _, err = stunReadMsg(ctrlConn); err != nil {
 		return nil, fmt.Errorf("turn: read permission response: %w", err)
 	}
 	if msgType != stunPermOK {
@@ -445,7 +454,7 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 	}
 
 	// Read Connect OK - contains CONNECTION-ID
-	msgType, attrs, err = stunReadMsg(ctrlConn)
+	msgType, _, attrs, err = stunReadMsg(ctrlConn)
 	if err != nil {
 		return nil, fmt.Errorf("turn: read connect response: %w", err)
 	}
@@ -468,14 +477,14 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 		dataConn.SetDeadline(deadline)
 	}
 
-	bindAttrs := append([][]byte{stunBuildAttr(stunAttrConnID, connID)}, authAttrs...)
-	bindMsg := stunSign(stunBuildMsg(stunBindReq, stunNewTxnID(), bindAttrs...), key)
+	bindAttrs := append([][]byte{stunBuildAttr(stunAttrConnID, connID)}, control.authAttrs()...)
+	bindMsg := stunSign(stunBuildMsg(stunBindReq, stunNewTxnID(), bindAttrs...), control.key)
 	if _, err := dataConn.Write(bindMsg); err != nil {
 		dataConn.Close()
 		return nil, fmt.Errorf("turn: send connection bind: %w", err)
 	}
 
-	msgType, _, err = stunReadMsg(dataConn)
+	msgType, _, _, err = stunReadMsg(dataConn)
 	if err != nil {
 		dataConn.Close()
 		return nil, fmt.Errorf("turn: read bind response: %w", err)
@@ -488,7 +497,156 @@ func (t *Turn) turnConnect(ctx context.Context, ctrlConn net.Conn, targetIP net.
 	// Clear deadline - data connection is now a transparent TCP tunnel
 	dataConn.SetDeadline(time.Time{})
 
-	return &turnDataConn{Conn: dataConn, ctrlConn: ctrlConn}, nil
+	conn := newTurnDataConn(dataConn, ctrlConn)
+	go control.run(conn, allocationLifetime, turnPermissionRefreshInterval)
+	return conn, nil
+}
+
+type turnControl struct {
+	conn       net.Conn
+	user       string
+	pass       string
+	realm      string
+	nonce      []byte
+	key        []byte
+	targetIP   net.IP
+	targetPort uint16
+}
+
+func (c *turnControl) authAttrs() [][]byte {
+	if c.key == nil {
+		return nil
+	}
+	return [][]byte{
+		stunBuildAttr(stunAttrUsername, []byte(c.user)),
+		stunBuildAttr(stunAttrRealm, []byte(c.realm)),
+		stunBuildAttr(stunAttrNonce, c.nonce),
+	}
+}
+
+func (c *turnControl) updateAuth(attrs map[uint16][]byte) error {
+	if c.user == "" {
+		return fmt.Errorf("turn: server requested authentication without configured credentials")
+	}
+	realm := attrs[stunAttrRealm]
+	if len(realm) == 0 {
+		realm = []byte(c.realm)
+	}
+	nonce := attrs[stunAttrNonce]
+	if len(realm) == 0 || len(nonce) == 0 {
+		return fmt.Errorf("turn: authentication challenge missing realm or nonce")
+	}
+	c.realm = string(realm)
+	c.nonce = append(c.nonce[:0], nonce...)
+	h := md5.Sum([]byte(c.user + ":" + c.realm + ":" + c.pass))
+	c.key = append(c.key[:0], h[:]...)
+	return nil
+}
+
+func (c *turnControl) request(requestType, successType, errorType uint16, buildAttrs func([12]byte) [][]byte) (map[uint16][]byte, error) {
+	defer c.conn.SetDeadline(time.Time{})
+	for attempt := 0; attempt < 2; attempt++ {
+		tid := stunNewTxnID()
+		attrs := buildAttrs(tid)
+		attrs = append(attrs, c.authAttrs()...)
+		request := stunSign(stunBuildMsg(requestType, tid, attrs...), c.key)
+
+		if err := c.conn.SetDeadline(time.Now().Add(turnControlRequestTimeout)); err != nil {
+			return nil, fmt.Errorf("turn: set control deadline: %w", err)
+		}
+		if _, err := c.conn.Write(request); err != nil {
+			return nil, fmt.Errorf("turn: send control request 0x%04x: %w", requestType, err)
+		}
+
+		for {
+			msgType, responseTID, responseAttrs, err := stunReadMsg(c.conn)
+			if err != nil {
+				return nil, fmt.Errorf("turn: read control response 0x%04x: %w", requestType, err)
+			}
+			if responseTID != tid {
+				continue
+			}
+			switch msgType {
+			case successType:
+				return responseAttrs, nil
+			case errorType:
+				code := stunParseErrCode(responseAttrs[stunAttrErrCode])
+				if attempt == 0 && (code == 401 || code == 438) {
+					if err := c.updateAuth(responseAttrs); err != nil {
+						return nil, err
+					}
+					break
+				}
+				return nil, fmt.Errorf("turn: control request 0x%04x failed (%d)", requestType, code)
+			default:
+				return nil, fmt.Errorf("turn: unexpected control response 0x%04x for request 0x%04x", msgType, requestType)
+			}
+			break
+		}
+	}
+	return nil, fmt.Errorf("turn: control request 0x%04x authentication retry failed", requestType)
+}
+
+func (c *turnControl) refreshAllocation(lifetime time.Duration) (time.Duration, error) {
+	if lifetime <= 0 {
+		lifetime = turnDefaultAllocationLifetime
+	}
+	lifetimeValue := make([]byte, 4)
+	binary.BigEndian.PutUint32(lifetimeValue, uint32(lifetime/time.Second))
+	attrs, err := c.request(stunRefreshReq, stunRefreshOK, stunRefreshErr, func([12]byte) [][]byte {
+		return [][]byte{stunBuildAttr(stunAttrLifetime, lifetimeValue)}
+	})
+	if err != nil {
+		return 0, err
+	}
+	return stunParseLifetime(attrs, lifetime), nil
+}
+
+func (c *turnControl) refreshPermission() error {
+	_, err := c.request(stunPermReq, stunPermOK, stunPermErr, func(tid [12]byte) [][]byte {
+		peer := stunXorPeerAddr(c.targetIP, c.targetPort, tid)
+		if peer == nil {
+			return nil
+		}
+		return [][]byte{stunBuildAttr(stunAttrXorPeer, peer)}
+	})
+	return err
+}
+
+func (c *turnControl) run(conn *turnDataConn, lifetime, permissionInterval time.Duration) {
+	timer := time.NewTimer(turnControlRefreshInterval(lifetime, permissionInterval))
+	defer timer.Stop()
+	for {
+		select {
+		case <-conn.done:
+			return
+		case <-timer.C:
+			refreshedLifetime, err := c.refreshAllocation(lifetime)
+			if err == nil {
+				err = c.refreshPermission()
+			}
+			if err != nil {
+				conn.closeWithControlError(err)
+				return
+			}
+			lifetime = refreshedLifetime
+			timer.Reset(turnControlRefreshInterval(lifetime, permissionInterval))
+		}
+	}
+}
+
+func turnControlRefreshInterval(lifetime, permissionInterval time.Duration) time.Duration {
+	if lifetime <= 0 {
+		lifetime = turnDefaultAllocationLifetime
+	}
+	interval := lifetime / 2
+	if permissionInterval > 0 && permissionInterval < interval {
+		interval = permissionInterval
+	}
+	if interval < time.Second {
+		return time.Second
+	}
+	return interval
 }
 
 // buildPeerMsg builds a STUN message containing XOR-PEER-ADDRESS for the target.
@@ -505,12 +663,78 @@ func (t *Turn) buildPeerMsg(msgType uint16, targetIP net.IP, targetPort uint16, 
 // turnDataConn wraps the TURN data connection and ensures the control connection is closed together.
 type turnDataConn struct {
 	net.Conn
-	ctrlConn net.Conn
+	ctrlConn   net.Conn
+	done       chan struct{}
+	closeOnce  sync.Once
+	closeErr   error
+	controlMu  sync.RWMutex
+	controlErr error
+}
+
+func newTurnDataConn(conn, ctrlConn net.Conn) *turnDataConn {
+	return &turnDataConn{
+		Conn:     conn,
+		ctrlConn: ctrlConn,
+		done:     make(chan struct{}),
+	}
+}
+
+func (c *turnDataConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	return n, c.replaceWithControlError(err)
+}
+
+func (c *turnDataConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	return n, c.replaceWithControlError(err)
 }
 
 func (c *turnDataConn) Close() error {
-	c.ctrlConn.Close()
-	return c.Conn.Close()
+	c.closeOnce.Do(func() {
+		close(c.done)
+		ctrlErr := c.ctrlConn.Close()
+		c.closeErr = c.Conn.Close()
+		if c.closeErr == nil {
+			c.closeErr = ctrlErr
+		}
+	})
+	return c.closeErr
+}
+
+func (c *turnDataConn) CloseWrite() error {
+	type closeWriter interface {
+		CloseWrite() error
+	}
+	if conn, ok := N.FindUpstream[closeWriter](c.Conn, nil); ok {
+		return conn.CloseWrite()
+	}
+	return c.Close()
+}
+
+func (c *turnDataConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *turnDataConn) closeWithControlError(err error) {
+	c.controlMu.Lock()
+	if c.controlErr == nil {
+		c.controlErr = fmt.Errorf("turn control connection failed: %w", err)
+	}
+	c.controlMu.Unlock()
+	_ = c.Close()
+}
+
+func (c *turnDataConn) replaceWithControlError(err error) error {
+	if err == nil {
+		return nil
+	}
+	c.controlMu.RLock()
+	controlErr := c.controlErr
+	c.controlMu.RUnlock()
+	if controlErr != nil {
+		return controlErr
+	}
+	return err
 }
 
 // --- STUN protocol helpers ---
@@ -576,7 +800,7 @@ func stunXorPeerAddr(ip net.IP, port uint16, tid [12]byte) []byte {
 }
 
 // stunParseXorPeerAddr decodes an XOR-PEER-ADDRESS attribute value back to IP and port.
-func stunParseXorPeerAddr(b []byte) (net.IP, uint16) {
+func stunParseXorPeerAddr(b []byte, tid [12]byte) (net.IP, uint16) {
 	if len(b) < 8 {
 		return nil, 0
 	}
@@ -590,8 +814,11 @@ func stunParseXorPeerAddr(b []byte) (net.IP, uint16) {
 	}
 	if b[1] == 0x02 && len(b) >= 20 {
 		ip := make(net.IP, 16)
+		var xorKey [16]byte
+		copy(xorKey[:4], stunMagicCookie[:])
+		copy(xorKey[4:], tid[:])
 		for i := 0; i < 16; i++ {
-			ip[i] = b[4+i] ^ stunMagicCookie[i%4]
+			ip[i] = b[4+i] ^ xorKey[i]
 		}
 		return ip, port
 	}
@@ -614,24 +841,25 @@ func stunSign(msg []byte, key []byte) []byte {
 }
 
 // stunReadMsg reads and parses one STUN message from a reader.
-func stunReadMsg(r io.Reader) (msgType uint16, attrs map[uint16][]byte, err error) {
+func stunReadMsg(r io.Reader) (msgType uint16, tid [12]byte, attrs map[uint16][]byte, err error) {
 	hdr := make([]byte, 20)
 	if _, err = io.ReadFull(r, hdr); err != nil {
-		return 0, nil, err
+		return 0, tid, nil, err
 	}
 	if hdr[4] != stunMagicCookie[0] || hdr[5] != stunMagicCookie[1] ||
 		hdr[6] != stunMagicCookie[2] || hdr[7] != stunMagicCookie[3] {
-		return 0, nil, fmt.Errorf("invalid STUN magic cookie")
+		return 0, tid, nil, fmt.Errorf("invalid STUN magic cookie")
 	}
 
 	msgType = binary.BigEndian.Uint16(hdr)
+	copy(tid[:], hdr[8:20])
 	bodyLen := int(binary.BigEndian.Uint16(hdr[2:]))
 	attrs = make(map[uint16][]byte)
 
 	if bodyLen > 0 {
 		body := make([]byte, bodyLen)
 		if _, err = io.ReadFull(r, body); err != nil {
-			return 0, nil, err
+			return 0, tid, nil, err
 		}
 		for o := 0; o+4 <= bodyLen; {
 			at := binary.BigEndian.Uint16(body[o:])
@@ -654,4 +882,16 @@ func stunParseErrCode(d []byte) int {
 		return 0
 	}
 	return int(d[2]&7)*100 + int(d[3])
+}
+
+func stunParseLifetime(attrs map[uint16][]byte, fallback time.Duration) time.Duration {
+	value := attrs[stunAttrLifetime]
+	if len(value) < 4 {
+		return fallback
+	}
+	seconds := binary.BigEndian.Uint32(value)
+	if seconds == 0 {
+		return fallback
+	}
+	return time.Duration(seconds) * time.Second
 }
