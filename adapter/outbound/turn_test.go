@@ -985,6 +985,93 @@ func TestTurnAllocateUDPRequestsDualFamiliesByDefault(t *testing.T) {
 	_ = server.Close()
 }
 
+func TestTurnAllocateUDPFallsBackWhenDualAllocationUnsupported(t *testing.T) {
+	client, server := net.Pipe()
+	turn := &Turn{Base: &Base{prefer: C.DualStack}}
+	var packetConn net.PacketConn
+	t.Cleanup(func() {
+		_ = server.Close()
+		if packetConn != nil {
+			_ = packetConn.Close()
+		}
+	})
+
+	serverErr := make(chan error, 1)
+	go func() {
+		allocate, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		additionalFamily := allocate.attr(stunAttrAdditionalFamily)
+		if allocate.attr(stunAttrReqFamily) != nil || len(additionalFamily) != 4 || additionalFamily[0] != stunAddressFamilyIPv6 {
+			serverErr <- fmt.Errorf("initial allocation did not request an additional IPv6 family")
+			return
+		}
+		if err := writeAll(server, stunBuildMsg(stunAllocateErr, allocate.transactionID,
+			stunBuildAttr(stunAttrErrCode, []byte{0, 0, 4, 40}),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		fallback, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if fallback.messageType != stunAllocateReq || fallback.attr(stunAttrReqFamily) != nil || fallback.attr(stunAttrAdditionalFamily) != nil {
+			serverErr <- fmt.Errorf("fallback allocation retained address-family attributes")
+			return
+		}
+		transport := fallback.attr(stunAttrReqTran)
+		if len(transport) != 4 || transport[0] != 17 {
+			serverErr <- fmt.Errorf("fallback requested transport = %x, want UDP", transport)
+			return
+		}
+		lifetime := make([]byte, 4)
+		binary.BigEndian.PutUint32(lifetime, 600)
+		if err := writeAll(server, stunBuildMsg(stunAllocateOK, fallback.transactionID,
+			stunBuildAttr(stunAttrLifetime, lifetime),
+			stunBuildAttr(stunAttrXorRelay, stunXorPeerAddr(net.ParseIP("192.0.2.100"), 50000, fallback.transactionID)),
+			stunBuildAttr(stunAttrXorMap, stunXorPeerAddr(net.ParseIP("192.0.2.101"), 40000, fallback.transactionID)),
+		)); err != nil {
+			serverErr <- err
+			return
+		}
+
+		deletion, err := stunReadMessage(server)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if deletion.messageType != stunRefreshReq || !bytes.Equal(deletion.attr(stunAttrLifetime), []byte{0, 0, 0, 0}) {
+			serverErr <- fmt.Errorf("close did not send Refresh(LIFETIME=0)")
+			return
+		}
+		serverErr <- writeAll(server, stunBuildMsg(stunRefreshOK, deletion.transactionID,
+			stunBuildAttr(stunAttrLifetime, []byte{0, 0, 0, 0}),
+		))
+	}()
+
+	var err error
+	packetConn, err = turn.turnAllocateUDP(context.Background(), client, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnPacketConn := packetConn.(*turnPacketConn)
+	if !turnPacketConn.families.contains(stunAddressFamilyIPv4) || turnPacketConn.families.contains(stunAddressFamilyIPv6) {
+		t.Fatalf("fallback relay families = %02b, want IPv4 only", turnPacketConn.families)
+	}
+	if err := packetConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	packetConn = nil
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTurnPacketConnCoalescesConcurrentPermissionCreation(t *testing.T) {
 	client, server := net.Pipe()
 	control := newTurnControl(client, "", "")

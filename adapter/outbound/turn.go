@@ -244,26 +244,46 @@ func (t *Turn) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 func (t *Turn) turnAllocateUDP(ctx context.Context, ctrlConn net.Conn, requiredFamily byte) (net.PacketConn, error) {
 	transportVal := []byte{17, 0, 0, 0} // UDP = protocol number 17
 	control := newTurnControl(ctrlConn, t.user, t.pass)
-	response, err := control.request(ctx, stunAllocateReq, stunAllocateOK, stunAllocateErr, func([12]byte) [][]byte {
-		attrs := [][]byte{stunBuildAttr(stunAttrReqTran, transportVal)}
-		switch t.prefer {
-		case C.IPv4Only:
-			attrs = append(attrs, stunAddressFamilyAttr(stunAttrReqFamily, stunAddressFamilyIPv4))
-		case C.IPv6Only:
-			attrs = append(attrs, stunAddressFamilyAttr(stunAttrReqFamily, stunAddressFamilyIPv6))
-		default:
-			if requiredFamily == stunAddressFamilyIPv6 {
-				// Request IPv6 directly for compatibility with RFC 6156 servers
-				// that predate dual-family allocations.
-				attrs = append(attrs, stunAddressFamilyAttr(stunAttrReqFamily, stunAddressFamilyIPv6))
-			} else {
-				// A UDP PacketConn can serve multiple peers, so request both relay
-				// families when the server supports dual allocations.
-				attrs = append(attrs, stunAddressFamilyAttr(stunAttrAdditionalFamily, stunAddressFamilyIPv6))
-			}
+	requestedFamily := byte(0)
+	additionalFamily := byte(0)
+	switch t.prefer {
+	case C.IPv4Only:
+		requestedFamily = stunAddressFamilyIPv4
+	case C.IPv6Only:
+		requestedFamily = stunAddressFamilyIPv6
+	default:
+		if requiredFamily == stunAddressFamilyIPv6 {
+			// Request IPv6 directly for compatibility with RFC 6156 servers
+			// that predate dual-family allocations.
+			requestedFamily = stunAddressFamilyIPv6
+		} else {
+			// A UDP PacketConn can serve multiple peers, so request both relay
+			// families when the server supports dual allocations.
+			additionalFamily = stunAddressFamilyIPv6
 		}
-		return attrs
-	})
+	}
+	requestAllocation := func(requestedFamily, additionalFamily byte) (*stunMessage, error) {
+		return control.request(ctx, stunAllocateReq, stunAllocateOK, stunAllocateErr, func([12]byte) [][]byte {
+			attrs := [][]byte{stunBuildAttr(stunAttrReqTran, transportVal)}
+			if requestedFamily != 0 {
+				attrs = append(attrs, stunAddressFamilyAttr(stunAttrReqFamily, requestedFamily))
+			}
+			if additionalFamily != 0 {
+				attrs = append(attrs, stunAddressFamilyAttr(stunAttrAdditionalFamily, additionalFamily))
+			}
+			return attrs
+		})
+	}
+	response, err := requestAllocation(requestedFamily, additionalFamily)
+	if err != nil && additionalFamily != 0 {
+		var responseErr *turnResponseError
+		if errors.As(err, &responseErr) && responseErr.code == 440 {
+			// RFC 8656 servers can reject an ADDITIONAL-ADDRESS-FAMILY request
+			// when dual allocations are disabled. Retry without address-family
+			// attributes, which requests the default single IPv4 allocation.
+			response, err = requestAllocation(0, 0)
+		}
+	}
 	if err != nil {
 		_ = control.Close()
 		return nil, fmt.Errorf("turn udp: allocate relay: %w", err)
