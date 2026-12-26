@@ -909,6 +909,32 @@ func TestTurnControlRefreshInterval(t *testing.T) {
 	}
 }
 
+func TestTurnDataConnNormalCloseDoesNotRecordControlError(t *testing.T) {
+	controlClient, controlServer := net.Pipe()
+	dataClient, dataServer := net.Pipe()
+	control := newTurnControl(controlClient, "", "")
+	conn := newTurnDataConn(dataClient, control)
+	t.Cleanup(func() {
+		_ = controlServer.Close()
+		_ = dataServer.Close()
+	})
+
+	// Closing the control first makes allocation deletion a no-op and models
+	// the point at which a refresh wakes up because normal Close shut it down.
+	_ = control.Close()
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn.closeWithControlError(errors.New("refresh interrupted by normal close"))
+
+	conn.controlMu.RLock()
+	controlErr := conn.controlErr
+	conn.controlMu.RUnlock()
+	if controlErr != nil {
+		t.Fatalf("normal close recorded a control error: %v", controlErr)
+	}
+}
+
 type closeWriteTestConn struct {
 	net.Conn
 	closeWriteCalled bool

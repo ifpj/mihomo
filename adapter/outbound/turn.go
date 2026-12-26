@@ -1556,7 +1556,20 @@ func (c *turnDataConn) Upstream() any {
 }
 
 func (c *turnDataConn) closeWithControlError(err error) {
+	select {
+	case <-c.done:
+		// A normal Close won the race with a background refresh failure.
+		// Preserve normal connection-close semantics in that case.
+		return
+	default:
+	}
 	c.controlMu.Lock()
+	select {
+	case <-c.done:
+		c.controlMu.Unlock()
+		return
+	default:
+	}
 	if c.controlErr == nil {
 		c.controlErr = fmt.Errorf("turn control connection failed: %w", err)
 	}
